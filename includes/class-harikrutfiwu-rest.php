@@ -26,6 +26,59 @@ class HARIKRUTFIWU_REST {
 		add_filter( 'woocommerce_rest_pre_insert_product_object', array( $this, 'prepare_product' ), 10, 2 );
 		add_filter( 'woocommerce_rest_prepare_product', array( $this, 'prepare_response' ), 10, 3 );
 		add_filter( 'woocommerce_rest_pre_insert_product', array( $this, 'prepare_legacy_product' ), 10, 2 );
+		add_filter( 'rest_request_after_callbacks', array( $this, 'prepare_store_api_response' ), 10, 3 );
+	}
+
+	/**
+	 * Populate the standard Store API images field before WordPress filters response fields.
+	 *
+	 * @param WP_REST_Response|WP_Error $response Route response.
+	 * @param array                     $handler  Matched route handler.
+	 * @param WP_REST_Request           $request  Product request.
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function prepare_store_api_response( $response, $handler, $request ) {
+		if ( ! $response instanceof WP_REST_Response || $response->is_error() || 'GET' !== $request->get_method() || ! preg_match( '#^/wc/store(?:/v1)?/products(?:/[^/]+)?/?$#', $request->get_route() ) || ! function_exists( 'wc_get_product' ) ) {
+			return $response;
+		}
+
+		$fields = wp_parse_list( $request->get_param( '_fields' ) ?? '' );
+		if ( $fields && ! rest_is_field_included( 'images', $fields ) ) {
+			return $response;
+		}
+
+		$data = $response->get_data();
+		if ( ! is_array( $data ) ) {
+			return $response;
+		}
+
+		if ( isset( $data['id'], $data['images'] ) ) {
+			$data = $this->prepare_store_api_product( $data );
+		} else {
+			foreach ( $data as $index => $item ) {
+				if ( is_array( $item ) && isset( $item['id'], $item['images'] ) ) {
+					$data[ $index ] = $this->prepare_store_api_product( $item );
+				}
+			}
+		}
+		$response->set_data( $data );
+
+		return $response;
+	}
+
+	/**
+	 * Resolve one product's images using its saved external URLs.
+	 *
+	 * @param array $data Store API product data.
+	 * @return array
+	 */
+	private function prepare_store_api_product( $data ) {
+		global $harikrutfiwu;
+		$product = wc_get_product( $data['id'] );
+		if ( $product instanceof WC_Product && is_array( $data['images'] ) ) {
+			$data['images'] = $harikrutfiwu->common->harikrutfiwu_store_api_product_images( $data['images'], $product );
+		}
+		return $data;
 	}
 
 	/**

@@ -109,9 +109,19 @@ class HARIKRUTFIWU_Common {
 	 * @return array
 	 */
 	public function harikrutfiwu_store_api_cart_item_images( $product_images, $cart_item ) {
-		$product = $cart_item['data'] ?? null;
+		$featured = $this->harikrutfiwu_get_store_api_featured_image( $cart_item['data'] ?? null );
+		return $this->harikrutfiwu_prepend_store_api_image( $product_images, $featured );
+	}
+
+	/**
+	 * Resolve the external featured image, including a variation's parent fallback.
+	 *
+	 * @param WC_Product|null $product Product instance.
+	 * @return object|null
+	 */
+	private function harikrutfiwu_get_store_api_featured_image( $product ) {
 		if ( ! $product instanceof WC_Product || $this->harikrutfiwu_is_disallow_posttype( 'product' ) ) {
-			return $product_images;
+			return null;
 		}
 
 		global $harikrutfiwu;
@@ -128,12 +138,25 @@ class HARIKRUTFIWU_Common {
 		}
 
 		if ( empty( $image_data['img_url'] ) ) {
-			return $product_images;
+			return null;
 		}
 
-		$image_url = esc_url_raw( $image_data['img_url'] );
+		return $this->harikrutfiwu_get_store_api_image( $image_id, $image_data['img_url'], get_the_title( $image_id ), $image_data['img_alt'] ?? '' );
+	}
+
+	/**
+	 * Format an external image using the Store API image schema.
+	 *
+	 * @param int    $image_id  Image ID.
+	 * @param string $image_url External image URL.
+	 * @param string $name      Image name.
+	 * @param string $alt       Alternative text.
+	 * @return object|null
+	 */
+	private function harikrutfiwu_get_store_api_image( $image_id, $image_url, $name, $alt = '' ) {
+		$image_url = esc_url_raw( $image_url );
 		if ( ! wp_parse_url( $image_url, PHP_URL_HOST ) ) {
-			return $product_images;
+			return null;
 		}
 
 		$thumbnail = $image_url;
@@ -141,29 +164,89 @@ class HARIKRUTFIWU_Common {
 			$thumbnail = $this->harikrutfiwu_resize_image_on_the_fly( $image_url, 'woocommerce_thumbnail' );
 		}
 
+		return (object) array(
+			'id'               => (int) $image_id,
+			'src'              => $image_url,
+			'thumbnail'        => $thumbnail,
+			'srcset'           => '',
+			'sizes'            => '',
+			'thumbnail_srcset' => '',
+			'thumbnail_sizes'  => '',
+			'name'             => $name,
+			'alt'              => $alt,
+		);
+	}
+
+	/**
+	 * Keep an external featured image first without duplicating an existing entry.
+	 *
+	 * @param array       $product_images Store API image objects.
+	 * @param object|null $featured       External featured image.
+	 * @return array
+	 */
+	private function harikrutfiwu_prepend_store_api_image( $product_images, $featured ) {
+		if ( ! $featured ) {
+			return $product_images;
+		}
+
 		// Keep the featured image first and avoid duplicating an already resolved URL.
 		foreach ( $product_images as $index => $image ) {
-			if ( (int) $image->id === $image_id || $image->src === $image_url ) {
+			$image = (object) $image;
+			if ( (int) $image->id === $featured->id || $image->src === $featured->src ) {
 				unset( $product_images[ $index ] );
 			}
 		}
 
-		array_unshift(
-			$product_images,
-			(object) array(
-				'id'               => $image_id,
-				'src'              => $image_url,
-				'thumbnail'        => $thumbnail,
-				'srcset'           => '',
-				'sizes'            => '',
-				'thumbnail_srcset' => '',
-				'thumbnail_sizes'  => '',
-				'name'             => get_the_title( $image_id ),
-				'alt'              => $image_data['img_alt'] ?? '',
-			)
-		);
+		array_unshift( $product_images, $featured );
 
 		return $product_images;
+	}
+
+	/**
+	 * Supply external featured and gallery images to the Store API products routes.
+	 *
+	 * @param array      $product_images Store API image objects.
+	 * @param WC_Product $product        Product instance.
+	 * @return array
+	 */
+	public function harikrutfiwu_store_api_product_images( $product_images, $product ) {
+		if ( $this->harikrutfiwu_is_disallow_posttype( 'product' ) ) {
+			return $product_images;
+		}
+
+		$featured = $this->harikrutfiwu_get_store_api_featured_image( $product );
+		if ( $product instanceof WC_Product_Variation && $this->harikrutfiwu_is_disallow_posttype( 'product_variation' ) ) {
+			return $this->harikrutfiwu_prepend_store_api_image( $product_images, $featured );
+		}
+
+		$gallery_ids    = $this->harikrutfiwu_set_customized_gallary_ids( array(), $product );
+		$gallery_images = array();
+		foreach ( $gallery_ids as $gallery_id ) {
+			$source = $this->harikrutfiwu_replace_attachment_image_src( false, $gallery_id, 'full', false );
+			if ( ! empty( $source[0] ) ) {
+				$image = $this->harikrutfiwu_get_store_api_image( $gallery_id, $source[0], $product->get_name() );
+				if ( $image ) {
+					$gallery_images[] = $image;
+				}
+			}
+		}
+
+		if ( ! $gallery_images ) {
+			return $this->harikrutfiwu_prepend_store_api_image( $product_images, $featured );
+		}
+
+		// External galleries take precedence, as they do on the product page.
+		if ( ! $featured ) {
+			$featured_id = (int) $product->get_image_id();
+			foreach ( $product_images as $image ) {
+				if ( (int) ( (object) $image )->id === $featured_id ) {
+					$featured = $image;
+					break;
+				}
+			}
+		}
+
+		return $featured ? array_merge( array( $featured ), $gallery_images ) : $gallery_images;
 	}
 
 	/**
