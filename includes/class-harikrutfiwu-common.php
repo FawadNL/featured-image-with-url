@@ -62,6 +62,8 @@ class HARIKRUTFIWU_Common {
 			// Product Variation image Support.
 			add_filter( 'woocommerce_available_variation', array( $this, 'harikrutfiwu_woocommerce_available_variation' ), 99, 3 );
 			add_filter( 'render_block_woocommerce/product-gallery', array( $this, 'harikrutfiwu_product_gallery_variation_fallback' ), 10, 3 );
+			add_filter( 'render_block_woocommerce/product-gallery', array( $this, 'harikrutfiwu_lazy_load_gallery_dialog' ) );
+			add_filter( 'woocommerce_gallery_image_html_attachment_image_params', array( $this, 'harikrutfiwu_gallery_loading_attributes' ), 10, 4 );
 		}
 
 		// Add WooCommerce Product listable Thumbnail Support for Woo 3.5 or greater.
@@ -241,12 +243,32 @@ class HARIKRUTFIWU_Common {
 				$image_url = $this->harikrutfiwu_resize_image_on_the_fly( $image_url, $size );
 			}
 
+			// Preserve core loading, decoding, dimensions and theme attributes.
+			if ( class_exists( 'WP_HTML_Tag_Processor' ) && $html ) {
+				$processor = new WP_HTML_Tag_Processor( $html );
+				if ( $processor->next_tag( 'IMG' ) && $processor->get_attribute( 'src' ) === $image_url ) {
+					$processor->set_attribute( 'alt', $image_data['img_alt'] ?? '' );
+					$processor->add_class( 'external-img' );
+					$processor->add_class( 'wp-post-image' );
+					return $processor->get_updated_html();
+				}
+			}
+
+			$attr      = wp_parse_args( $attr );
 			$image_alt = ( $image_data['img_alt'] ) ? 'alt="' . esc_attr( $image_data['img_alt'] ) . '"' : '';
 			$classes   = 'external-img wp-post-image ';
 			$classes  .= ( isset( $attr['class'] ) ) ? $attr['class'] : '';
 			$style     = ( isset( $attr['style'] ) ) ? 'style="' . esc_attr( $attr['style'] ) . '"' : '';
 
-			$html = sprintf( '<img src="%s" %s class="%s" %s />', esc_url( $image_url ), $image_alt, esc_attr( $classes ), $style );
+			$main_image = is_singular() && get_queried_object_id() === $post_id;
+			$loading    = $attr['loading'] ?? ( $main_image || ! wp_lazy_loading_enabled( 'img', 'wp_get_attachment_image' ) ? 'eager' : 'lazy' );
+			$priority   = $attr['fetchpriority'] ?? '';
+			if ( 'high' === $priority && 'lazy' === $loading ) {
+				$loading = 'eager';
+			}
+			$loading  = in_array( $loading, array( 'lazy', 'eager' ), true ) ? ' loading="' . esc_attr( $loading ) . '"' : '';
+			$priority = in_array( $priority, array( 'high', 'low', 'auto' ), true ) ? ' fetchpriority="' . esc_attr( $priority ) . '"' : '';
+			$html     = sprintf( '<img src="%s" %s class="%s" %s%s%s decoding="async" />', esc_url( $image_url ), $image_alt, esc_attr( $classes ), $style, $loading, $priority );
 		}
 		return $html;
 	}
@@ -348,8 +370,6 @@ class HARIKRUTFIWU_Common {
 	 * @return array
 	 */
 	public function harikrutfiwu_get_wcgallary_meta( $post_id ) {
-		$image_meta = array();
-
 		$gallary_images = get_post_meta( $post_id, HARIKRUTFIWU_WCGALLARY, true );
 
 		// Compatibility with "Featured Image by URL" plugin.
@@ -361,40 +381,15 @@ class HARIKRUTFIWU_Common {
 			}
 		}
 
-		if ( ! is_array( $gallary_images ) && ! empty( $gallary_images ) ) {
-			$gallary_images = explode( ',', $gallary_images );
-			if ( ! empty( $gallary_images ) ) {
-				$gallarys = array();
-				foreach ( $gallary_images as $gallary_image ) {
-					$gallary        = array();
-					$gallary['url'] = $gallary_image;
-
-					$imagesizes        = $this->get_image_sizes( $gallary_image );
-					$gallary['width']  = isset( $imagesizes[0] ) ? $imagesizes[0] : '';
-					$gallary['height'] = isset( $imagesizes[1] ) ? $imagesizes[1] : '';
-
-					$gallarys[] = $gallary;
-				}
-				$gallary_images = $gallarys;
-				update_post_meta( $post_id, HARIKRUTFIWU_WCGALLARY, $gallary_images );
-				return $gallary_images;
-			}
-		} else {
-			if ( ! empty( $gallary_images ) ) {
-				$need_update = false;
-				foreach ( $gallary_images as $key => $gallary_image ) {
-					if ( ! isset( $gallary_image['width'] ) && isset( $gallary_image['url'] ) ) {
-						$imagesizes1                      = $this->get_image_sizes( $gallary_image['url'] );
-						$gallary_images[ $key ]['width']  = isset( $imagesizes1[0] ) ? $imagesizes1[0] : '';
-						$gallary_images[ $key ]['height'] = isset( $imagesizes1[1] ) ? $imagesizes1[1] : '';
-						$need_update                      = true;
-					}
-				}
-				if ( $need_update ) {
-					update_post_meta( $post_id, HARIKRUTFIWU_WCGALLARY, $gallary_images );
-				}
-				return $gallary_images;
-			}
+		// Normalize legacy URL lists without requesting the remote images.
+		if ( is_string( $gallary_images ) && '' !== $gallary_images ) {
+			$gallary_images = array_map(
+				static function ( $url ) {
+					return array( 'url' => trim( $url ) );
+				},
+				explode( ',', $gallary_images )
+			);
+			update_post_meta( $post_id, HARIKRUTFIWU_WCGALLARY, $gallary_images );
 		}
 		return $gallary_images;
 	}
@@ -483,7 +478,7 @@ class HARIKRUTFIWU_Common {
 								$image_size['crop'],
 							);
 						} else {
-							if ( ! empty( $gallery_images[ $image_num ]['width'] ) && $gallery_images[ $image_num ]['width'] > 0 ) {
+							if ( ! empty( $gallery_images[ $image_num ]['width'] ) && ! empty( $gallery_images[ $image_num ]['height'] ) ) {
 								return array( $url, $gallery_images[ $image_num ]['width'], $gallery_images[ $image_num ]['height'], false );
 							} else {
 								return array( $url, 800, 600, false );
@@ -787,6 +782,68 @@ class HARIKRUTFIWU_Common {
 		}
 
 		return $block_content;
+	}
+
+	/**
+	 * Check whether an image ID represents an external product image.
+	 *
+	 * @param int $image_id Image ID.
+	 * @return bool
+	 */
+	private function harikrutfiwu_is_external_product_image( $image_id ) {
+		return $image_id > 0 && ( isset( $this->gallery_image_keys[ $image_id ] ) || in_array( get_post_type( $image_id ), array( 'product', 'product_variation' ), true ) );
+	}
+
+	/**
+	 * Defer external images in the closed Product Gallery lightbox.
+	 *
+	 * @param string $block_content Rendered gallery markup.
+	 * @return string
+	 */
+	public function harikrutfiwu_lazy_load_gallery_dialog( $block_content ) {
+		if ( ! class_exists( 'WP_HTML_Tag_Processor' ) ) {
+			return $block_content;
+		}
+
+		$processor = new WP_HTML_Tag_Processor( $block_content );
+		if ( ! $processor->next_tag(
+			array(
+				'tag_name'   => 'DIALOG',
+				'class_name' => 'wc-block-product-gallery-dialog',
+			)
+		) ) {
+			return $block_content;
+		}
+
+		while ( $processor->next_tag( array( 'tag_closers' => 'visit' ) ) ) {
+			if ( 'DIALOG' === $processor->get_tag() && $processor->is_tag_closer() ) {
+				break;
+			}
+			if ( 'IMG' === $processor->get_tag() && $this->harikrutfiwu_is_external_product_image( (int) $processor->get_attribute( 'data-image-id' ) ) ) {
+				$processor->set_attribute( 'loading', 'lazy' );
+				$processor->set_attribute( 'fetchpriority', 'low' );
+				$processor->set_attribute( 'decoding', 'async' );
+			}
+		}
+
+		return $processor->get_updated_html();
+	}
+
+	/**
+	 * Lazy-load secondary external images in the classic product gallery.
+	 *
+	 * @param array  $attributes Image attributes.
+	 * @param int    $image_id   Image ID.
+	 * @param string $image_size Image size.
+	 * @param bool   $main_image Whether the image is the main gallery image.
+	 * @return array
+	 */
+	public function harikrutfiwu_gallery_loading_attributes( $attributes, $image_id, $image_size, $main_image ) {
+		if ( $this->harikrutfiwu_is_external_product_image( $image_id ) ) {
+			$attributes['loading']  = $attributes['loading'] ?? ( $main_image ? 'eager' : 'lazy' );
+			$attributes['decoding'] = $attributes['decoding'] ?? 'async';
+		}
+		return $attributes;
 	}
 
 	/**
