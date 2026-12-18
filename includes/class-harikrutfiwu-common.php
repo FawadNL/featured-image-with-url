@@ -52,6 +52,7 @@ class HARIKRUTFIWU_Common {
 		add_filter( 'woocommerce_structured_data_product', array( $this, 'harikrutfiwu_woo_structured_data_product_support' ), 99, 2 );
 		add_filter( 'facebook_for_woocommerce_integration_prepare_product', array( $this, 'harikrutfiwu_facebook_for_woocommerce_support' ), 99, 2 );
 		add_filter( 'shopzio_product_image_from_id', array( $this, 'harikrutfiwu_shopzio_product_image_url' ), 10, 2 );
+		add_filter( 'woocommerce_store_api_cart_item_images', array( $this, 'harikrutfiwu_store_api_cart_item_images' ), 10, 2 );
 
 		if ( ! is_admin() || ( defined( 'DOING_AJAX' ) && DOING_AJAX ) ) {
 			add_action( 'init', array( $this, 'harikrutfiwu_set_thumbnail_id_true' ) );
@@ -96,6 +97,71 @@ class HARIKRUTFIWU_Common {
 			}
 		}
 		return $value;
+	}
+
+	/**
+	 * Supply external featured images to the Mini-Cart, Cart and Checkout blocks.
+	 *
+	 * @param array $product_images Store API image objects.
+	 * @param array $cart_item       Cart item data.
+	 * @return array
+	 */
+	public function harikrutfiwu_store_api_cart_item_images( $product_images, $cart_item ) {
+		$product = $cart_item['data'] ?? null;
+		if ( ! $product instanceof WC_Product || $this->harikrutfiwu_is_disallow_posttype( 'product' ) ) {
+			return $product_images;
+		}
+
+		global $harikrutfiwu;
+		$image_id   = $product->get_id();
+		$image_data = $harikrutfiwu->admin->harikrutfiwu_get_image_meta( $image_id );
+		if ( $product instanceof WC_Product_Variation ) {
+			if ( $this->harikrutfiwu_is_disallow_posttype( 'product_variation' ) ) {
+				$image_data = array();
+			}
+			if ( empty( $image_data['img_url'] ) && ! $product->get_image_id( 'edit' ) ) {
+				$image_id   = $product->get_parent_id();
+				$image_data = $harikrutfiwu->admin->harikrutfiwu_get_image_meta( $image_id );
+			}
+		}
+
+		if ( empty( $image_data['img_url'] ) ) {
+			return $product_images;
+		}
+
+		$image_url = esc_url_raw( $image_data['img_url'] );
+		if ( ! wp_parse_url( $image_url, PHP_URL_HOST ) ) {
+			return $product_images;
+		}
+
+		$thumbnail = $image_url;
+		if ( apply_filters( 'harikrutfiwu_user_resized_images', true ) ) {
+			$thumbnail = $this->harikrutfiwu_resize_image_on_the_fly( $image_url, 'woocommerce_thumbnail' );
+		}
+
+		// Keep the featured image first and avoid duplicating an already resolved URL.
+		foreach ( $product_images as $index => $image ) {
+			if ( (int) $image->id === $image_id || $image->src === $image_url ) {
+				unset( $product_images[ $index ] );
+			}
+		}
+
+		array_unshift(
+			$product_images,
+			(object) array(
+				'id'               => $image_id,
+				'src'              => $image_url,
+				'thumbnail'        => $thumbnail,
+				'srcset'           => '',
+				'sizes'            => '',
+				'thumbnail_srcset' => '',
+				'thumbnail_sizes'  => '',
+				'name'             => get_the_title( $image_id ),
+				'alt'              => $image_data['img_alt'] ?? '',
+			)
+		);
+
+		return $product_images;
 	}
 
 	/**
